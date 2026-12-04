@@ -228,6 +228,7 @@ const zhCN: Dict = {
   // 筛选空态
   "empty.default": "这里还没有笔记哦",
   "empty.defaultSub": "在顶部输入框写下你的第一个想法吧～",
+  "empty.noFiles": "库中共有 {vault} 个 md 文件，但「{folder}」文件夹里一个都没有。请到 设置 → Memoria → 笔记文件夹 确认路径。",
   "empty.onThisDay": "往年的今天还没有记录",
   "empty.onThisDaySub": "要不看看随机的 5 条旧笔记？",
   "empty.onThisDayBtn": " 随机 5 条",
@@ -798,6 +799,7 @@ const enUS: Dict = {
   // Empty states
   "empty.default": "No memos yet",
   "empty.defaultSub": "Write your first thought in the top input box ～",
+  "empty.noFiles": "The vault has {vault} Markdown files, but none inside \"{folder}\". Check Settings → Memoria → notes folder.",
   "empty.onThisDay": "Nothing from past years on this day",
   "empty.onThisDaySub": "How about 5 random old memos?",
   "empty.onThisDayBtn": " Random 5",

@@ -150,9 +150,14 @@ export default class MemoriaPlugin extends Plugin {
     this.app.workspace.onLayoutReady(() => {
       if (this.unloaded) return;
       // One Markdown-only scan also populates restored statistics/calendar views.
-      void this.store.reloadAll().catch((err: unknown) => {
-        console.error("[Memoria] Failed to load notes after startup:", err);
-      });
+      // v2.4.8: 视图为了首屏会和页面同时出现，会在工作区恢复期间先扫一次，但那次
+      //   可能撞上库索引未就绪。这里只在"布局就绪后还没扫过"时才扫 —— 这是唯一
+      //   权威的一次，保证数据完整。
+      if (!this.store.isStable) {
+        void this.store.reloadAll().catch((err: unknown) => {
+          console.error("[Memoria] Failed to load notes after startup:", err);
+        });
+      }
       if (!this.settings.openOnStartup) return;
       void this.activateView().catch((err: unknown) => {
         console.error("[Memoria] Failed to open on startup:", err);

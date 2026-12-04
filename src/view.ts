@@ -34,6 +34,22 @@ import {
   WrapHandler,
 } from "./textarea-utils";
 
+/** v2.4.5: 图标 SVG 缓存。
+ *  卡片上每张要 4–5 个图标（置顶/收藏/引用/更多/折叠），50 张卡 = 200+ 次
+ *  `setIcon`，而每次 setIcon 都会重新解析一段 SVG 字符串。移动端这是首屏填充的
+ *  主要成本之一。这里缓存首个节点，之后用 cloneNode 复制，视觉与行为完全一致。 */
+const iconProto = new Map<string, SVGElement>();
+function setIconFast(el: HTMLElement, name: string): void {
+  const proto = iconProto.get(name);
+  if (!proto) {
+    setIcon(el, name);
+    const svg = el.querySelector("svg");
+    if (svg) iconProto.set(name, svg.cloneNode(true) as SVGElement);
+    return;
+  }
+  el.appendChild(proto.cloneNode(true));
+}
+
 interface Filter {
   tag: string | null;
   year: string | null;
@@ -81,6 +97,23 @@ export class MemoriaView extends ItemView {
     keyword: "",
   };
   private unsubscribe: (() => void) | null = null;
+  /** v2.4.3（issue #19）：启动/唤醒期的节流与取消状态，见 onOpen 注释 */
+  private disposed = false;
+  private initialPaintScheduled = false;
+  private renderPending = false;
+  /** 待绘制的卡片队列（每帧有绘制预算，避免一次长任务卡住主线程） */
+  private cardQueue: Array<{ parent: HTMLElement; memo: Memo }> = [];
+  private cardFlushHandle: number | null = null;
+  /** v2.4.7: 首屏是在视图挂进文档之前画的（那时量不到宽高、也不算折叠），
+   *  等它真正上屏后补画一次，保证折叠状态等依赖 layout 的结果是对的 */
+  private pendingPostAttachRefresh = false;
+  /** v2.4.7: 白屏兜底 —— 有数据却一张卡都没画出来时，绕过队列直接同步画 */
+  private directRenderOnce = false;
+  /** v2.4.9: 首屏是不是用上次会话的缓存画出来的 */
+  private hydratedFromCache = false;
+  /** v2.4.6: 滚动位置保持 —— store 驱动刷新时不把用户甩回顶部 */
+  private preserveScrollOnce = false;
+  private pendingScrollRestore: { key: string; visualTop: number } | null = null;
   private inputEl!: HTMLTextAreaElement;
   /** Keep the native image picker alive while iOS hands control to Photos/Camera. */
   private imagePickerEl: HTMLInputElement | null = null;
@@ -184,6 +217,9 @@ export class MemoriaView extends ItemView {
   }
 
   async onOpen(): Promise<void> {
+    this.disposed = false;
+    this.initialPaintScheduled = false;
+    this.renderPending = false;
     this.workspaceLeafEl = this.contentEl.closest(".workspace-leaf");
     this.workspaceLeafEl?.addClass("memoria-workspace-leaf");
     this.contentEl.addClass("memoria-root");
@@ -191,7 +227,8 @@ export class MemoriaView extends ItemView {
     this.syncSidebarLayout();
     this.layoutObserver = new ResizeObserver(() => this.syncSidebarLayout());
     this.layoutObserver.observe(this.contentEl);
-    this.unsubscribe = this.store.onChange(() => this.renderAll());
+    // v2.4.3: 数据变化走合并渲染，连续多次变更只画一帧
+    this.unsubscribe = this.store.onChange(() => this.requestRender());
 
     // v2.0.14: Obsidian 内置命令「在新标签页中打开光标处链接」默认占用 Ctrl+Enter。
     //   v2.0.17: 发送快捷键改为 sendHotkey 可配置，两种模式互斥：
@@ -216,22 +253,162 @@ export class MemoriaView extends ItemView {
       true // capture 阶段
     );
 
-    try {
-      await this.store.reloadAll();
-    } catch (err) {
-      console.error("[Memoria] reloadAll failed:", err);
-    }
-    // v1.1.7: 恢复上次未发送的草稿
+    // v2.4.4: 草稿恢复留在 onOpen —— 读的是 localStorage，同步且几乎零成本，
+    //   这样输入框一出现就带着上次没发完的字，用户可以立刻接着记。
+    //   （高度测量会触发强制布局，仍留给首帧）
     const draft = this.loadDraft();
     if (draft) this.inputEl.value = draft;
-    // v1.1.8: 初次渲染后按实际内容算一次高度
-    this.autoResizeInput();
-    // v2.0.17: 有草稿的话让输入卡片保持展开态
     this.syncInputCardContentState();
+
+    // v2.4.10: 首屏绘制一律推迟到布局就绪之后。
+    //   2.4.9 曾在 onOpen 里用缓存同步画首屏（为了"页面与内容同时出现"），
+    //   代价是把 6 张卡的排版算进了 Obsidian 的 Workspace 启动阶段（+100~200ms）。
+    //   既然启动时间优先，这里退回"onOpen 只建骨架"，缓存改在布局就绪后使用。
+
+    // v2.4.3（issue #19 · 安卓启动慢 4s）：这里只建骨架，**不同步加载数据、不立即渲染**。
+    //   原因：如果上次退出时 Memoria 是激活标签页，Obsidian 恢复工作区时会在
+    //   "Workspace" 阶段同步创建本视图并等待 onOpen 完成——onOpen 里做的每一毫秒
+    //   （vault.read 扫描 + 首屏 50 张卡的 MarkdownRenderer + 强制 layout）
+    //   都会直接加在启动耗时上。真机报告：Workspace 4,501ms，插件自身仅 63ms。
+    //   现在把这些工作交给布局就绪后的宏任务，启动关键路径上只剩 DOM 骨架。
+    this.scheduleInitialPaint();
+  }
+
+  /**
+   * v2.4.5：首屏填充调度。
+   *
+   * 关键点：**不等 `workspace.onLayoutReady`**。
+   *   onLayoutReady 要等全部核心插件 + 社区插件加载完才触发（真机实测约 570ms），
+   *   如果在这里等着，用户就会看到"面板已经出现、但空白半秒多"，然后文字才进来。
+   *   现在 onOpen 返回后的下一个宏任务就开始扫描并绘制：面板出现到有内容之间
+   *   只剩"扫描 + 一帧"，用户感知上就是同时出现。
+   *
+   * 为什么不等 layoutReady 也能画：2.4.2 及更早的版本本来就是在 onOpen 里同步渲染的，
+   *   宽高、折叠测量、侧栏布局都走同一套代码，不存在"布局就绪前画不出来"的问题。
+   *   扫描本身是异步的，也不会把时间记到 Obsidian 的 Workspace 启动阶段上。
+   */
+  private scheduleInitialPaint(): void {
+    if (this.initialPaintScheduled) return;
+    this.initialPaintScheduled = true;
+
+    const paint = () => {
+      if (this.disposed) return;
+      // 输入框高度依赖真实 layout，放到首帧再测（草稿已在 onOpen 恢复）
+      this.autoResizeInput();
+      if (this.store.isLoaded) {
+        this.requestRender();
+        return;
+      }
+      // v2.4.10: 有上次会话的缓存就先画缓存 —— 不用等读文件，内容能早 ~100ms 出现。
+      //   它只是显示层（isLoaded 仍为 false），权威扫描随后会整体替换。
+      if (this.hydrateFirstPaint()) return;
+      void this.store
+        .reloadAll()
+        .then(() => {
+          if (!this.disposed) this.requestRender();
+        })
+        .catch((err: unknown) => {
+          console.error("[Memoria] reloadAll failed:", err);
+          // 扫描失败也要画一帧，否则列表停在空白骨架（连空状态提示都没有）
+          if (!this.disposed) this.requestRender();
+        });
+    };
+
+    // v2.4.10: 启动优先 —— 布局就绪之前不碰数据，也不画任何卡片。
+    //   这段时间 Obsidian 正在加载核心/社区插件，任何主线程工作都会推迟
+    //   "布局就绪"这个时间点，直接反映在启动耗时上。
+    const start = () => window.setTimeout(paint, 0);
+    if (this.app.workspace.layoutReady) start();
+    else this.app.workspace.onLayoutReady(start);
+    this.scheduleBlankGuard();
+  }
+
+  /**
+   * v2.4.7：白屏兜底。
+   *
+   * 2.4.6 出过一次"面板在、一条笔记都看不到"的事故：卡片队列的存活判断写错，
+   * 整批卡片被当成"过期任务"丢弃，而且因为被 try/catch 包着，连报错都安静。
+   * 这里加一道自检：首屏之后如果「明明有数据、却一张卡都没画出来」，就绕过队列
+   * 直接同步重画一页，并且大声打出日志 —— 宁可卡一帧，也不能给用户一个空白页。
+   */
+  private scheduleBlankGuard(): void {
+    window.setTimeout(() => {
+      if (!this.disposed) this.runBlankGuard();
+    }, 1200);
+  }
+
+  /**
+   * v2.4.7/v2.4.8：首屏之后的自检，覆盖两种截然不同的失败：
+   *   1. 数据根本没读进来（store 为空）→ 再扫一次。布局就绪前那次扫描可能撞上
+   *      库索引未就绪，重扫一次通常就能拿到全部笔记。
+   *   2. 数据在、但一张卡都没画出来（渲染链路出问题）→ 绕过队列直接同步重画。
+   * 两种情况都会打日志，不允许再出现"静默空白"。
+   */
+  /** v2.4.9: 缓存命中则同步渲染首屏，返回是否命中 */
+  private hydrateFirstPaint(): boolean {
+    try {
+      if (!this.store.hydrateFromCache()) return false;
+    } catch (err) {
+      console.error("[Memoria] Failed to hydrate the first paint:", err);
+      return false;
+    }
     this.renderAll();
+    return true;
+  }
+
+  private runBlankGuard(): void {
+    if (this.disposed) return;
+    // v2.4.9: 布局就绪后的权威扫描迟迟没发生 → 补一次（缓存可能已经过期）
+    if (!this.store.isStable) {
+      console.error("[Memoria] No authoritative scan yet; rescanning.");
+      void this.store.reloadAll().catch((err: unknown) => {
+        console.error("[Memoria] Rescan failed:", err);
+      });
+      return;
+    }
+    if (this.listEl.querySelector(".memoria-card")) return;
+    if (!this.store.getAll().length) {
+      console.error("[Memoria] No notes loaded after first paint; rescanning.");
+      void this.store.reloadAll().catch((err: unknown) => {
+        console.error("[Memoria] Rescan failed:", err);
+      });
+      return;
+    }
+    console.error(
+      "[Memoria] Notes are loaded but nothing was drawn; forcing a direct render."
+    );
+    this.directRenderOnce = true;
+    try {
+      this.renderList();
+    } finally {
+      this.directRenderOnce = false;
+    }
+  }
+
+  /** v2.4.3：合并渲染 —— 一帧内多次 store 变更 / 多次 renderAll 请求只画一次。
+   *  旧实现里 store.emit() 与 onOpen 末尾各调一次 renderAll，首屏等于全量画两遍。 */
+  private requestRender(): void {
+    if (this.renderPending || this.disposed) return;
+    this.renderPending = true;
+    const flush = () => {
+      this.renderPending = false;
+      if (this.disposed) return;
+      // v2.4.6: 数据变化引起的重绘保持滚动位置；筛选/切换视图仍回到顶部（它们直接调 renderAll）
+      this.preserveScrollOnce = true;
+      this.renderAll();
+    };
+    // 页面隐藏时 rAF 不会触发，退回宏任务，避免内容长期不同步
+    if (activeDocument.visibilityState === "hidden") {
+      window.setTimeout(flush, 0);
+    } else {
+      window.requestAnimationFrame(flush);
+    }
   }
 
   async onClose(): Promise<void> {
+    this.disposed = true;
+    this.renderPending = false;
+    this.resetCardQueue();
     this.layoutObserver?.disconnect();
     this.layoutObserver = null;
     this.sidebarToggleEl = null;
@@ -264,12 +441,12 @@ export class MemoriaView extends ItemView {
     const topBar = main.createDiv({ cls: "memoria-topbar" });
     const titleWrap = topBar.createDiv({ cls: "memoria-topbar-title" });
     const logoEl = titleWrap.createSpan({ cls: "memoria-logo" });
-    setIcon(logoEl, "feather");
+    setIconFast(logoEl, "feather");
     titleWrap.createSpan({ cls: "memoria-brand", text: "Memoria" });
 
     const searchWrap = topBar.createDiv({ cls: "memoria-search-wrap" });
     const searchIcon = searchWrap.createDiv({ cls: "memoria-search-icon" });
-    setIcon(searchIcon, "search");
+    setIconFast(searchIcon, "search");
     this.searchEl = searchWrap.createEl("input", {
       cls: "memoria-search",
       attr: {
@@ -332,7 +509,7 @@ export class MemoriaView extends ItemView {
       cls: "memoria-icon-btn",
       attr: { "aria-label": t("card.exportTooltip") },
     });
-    setIcon(exportBtn, "download");
+    setIconFast(exportBtn, "download");
     exportBtn.addEventListener("click", (evt) => {
       const menu = new Menu();
       menu.addItem((item) =>
@@ -360,7 +537,7 @@ export class MemoriaView extends ItemView {
       cls: "memoria-icon-btn",
       attr: { "aria-label": t("toolbar.yearPanorama") },
     });
-    setIcon(yearBtn, "calendar-days");
+    setIconFast(yearBtn, "calendar-days");
     yearBtn.addEventListener("click", () => {
       void (async () => {
       const existing = this.app.workspace.getLeavesOfType(
@@ -385,7 +562,7 @@ export class MemoriaView extends ItemView {
       cls: "memoria-icon-btn",
       attr: { "aria-label": t("toolbar.statsReport") },
     });
-    setIcon(statsBtn, "bar-chart-3");
+    setIconFast(statsBtn, "bar-chart-3");
     statsBtn.addEventListener("click", () => {
       void (async () => {
       // 在新标签页打开数据报告视图
@@ -491,7 +668,7 @@ export class MemoriaView extends ItemView {
       cls: "memoria-fab",
       attr: { "aria-label": t("fab.aria") },
     });
-    setIcon(this.fabEl, "plus");
+    setIconFast(this.fabEl, "plus");
     this.fabEl.addEventListener("click", (e) => {
       e.stopPropagation();
       this.expandFabInput();
@@ -506,7 +683,7 @@ export class MemoriaView extends ItemView {
         cls: "memoria-input-close",
         attr: { "aria-label": t("fab.close") },
       });
-      setIcon(closeBtn, "x");
+      setIconFast(closeBtn, "x");
       closeBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         // v2.3.1: 点 ✕ 是用户**主动**收起的明确意图，强制收起（force=true）。
@@ -753,14 +930,14 @@ export class MemoriaView extends ItemView {
       cls: "memoria-tool-btn",
       attr: { "aria-label": t("toolbar.insertTag") },
     });
-    setIcon(addTagBtn, "hash");
+    setIconFast(addTagBtn, "hash");
     addTagBtn.addEventListener("click", () => this.insertAtCursor("#"));
 
     const addImageBtn = toolLeft.createEl("button", {
       cls: "memoria-tool-btn",
       attr: { "aria-label": t("toolbar.insertImage") },
     });
-    setIcon(addImageBtn, "image");
+    setIconFast(addImageBtn, "image");
     addImageBtn.addEventListener("click", () => this.pickImageFromDisk());
 
     // v1.1.7: 无序列表
@@ -768,7 +945,7 @@ export class MemoriaView extends ItemView {
       cls: "memoria-tool-btn",
       attr: { "aria-label": t("toolbar.insertUL") },
     });
-    setIcon(ulBtn, "list");
+    setIconFast(ulBtn, "list");
     ulBtn.addEventListener("click", () => this.insertListAtCursor("- "));
 
     // v1.1.7: 有序列表（v1.1.8 修复：序号自动 +1，而不是永远是 "1."）
@@ -776,7 +953,7 @@ export class MemoriaView extends ItemView {
       cls: "memoria-tool-btn",
       attr: { "aria-label": t("toolbar.insertOL") },
     });
-    setIcon(olBtn, "list-ordered");
+    setIconFast(olBtn, "list-ordered");
     olBtn.addEventListener("click", () => this.insertOrderedListAtCursor());
 
     // v1.1.7: 任务列表
@@ -784,14 +961,14 @@ export class MemoriaView extends ItemView {
       cls: "memoria-tool-btn",
       attr: { "aria-label": t("toolbar.insertTask") },
     });
-    setIcon(taskBtn, "square-check");
+    setIconFast(taskBtn, "square-check");
     taskBtn.addEventListener("click", () => this.insertListAtCursor("- [ ] "));
 
     const addTableBtn = toolLeft.createEl("button", {
       cls: "memoria-tool-btn",
       attr: { "aria-label": t("toolbar.insertTable") },
     });
-    setIcon(addTableBtn, "table");
+    setIconFast(addTableBtn, "table");
     addTableBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       this.showTablePicker(addTableBtn);
@@ -824,7 +1001,7 @@ export class MemoriaView extends ItemView {
         title: t("input.submit"),
       },
     });
-    setIcon(submitBtn, "send-horizontal");
+    setIconFast(submitBtn, "send-horizontal");
     submitBtn.addEventListener("click", () => {
       void this.submitMemo();
     });
@@ -1593,6 +1770,11 @@ export class MemoriaView extends ItemView {
   private syncSidebarLayout(): void {
     const width = this.contentEl.clientWidth;
     if (!width) return; // Hidden tabs should keep their last measured layout.
+    // v2.4.7: 视图上屏了 —— 如果首屏是在挂载前画的，补画一次让折叠测量拿到真实高度
+    if (this.pendingPostAttachRefresh) {
+      this.pendingPostAttachRefresh = false;
+      this.requestRender();
+    }
     // Mobile drawer CSS follows the window breakpoint; desktop side panes have
     // their own width independently of the application window.
     const layoutWidth = Platform.isMobile
@@ -2887,6 +3069,14 @@ export class MemoriaView extends ItemView {
     return result;
   }
   private renderList(): void {
+    // v2.4.6: 重建前记下"视口顶部那张卡 + 它的视觉位置"，画完后再按这张卡还原滚动
+    this.pendingScrollRestore = this.preserveScrollOnce
+      ? this.captureScrollAnchor()
+      : null;
+    this.preserveScrollOnce = false;
+    // v2.4.3: 清掉上一轮还没画完的卡片（listEl 即将重建，旧任务指向的是游离节点）
+    this.resetCardQueue();
+    if (!this.listEl.isConnected) this.pendingPostAttachRefresh = true;
     this.listEl.empty();
     this.childComponent.unload();
     this.childComponent = new Component();
@@ -2919,6 +3109,8 @@ export class MemoriaView extends ItemView {
       this.renderReviewToolbar(this.listEl);
     }
     if (memos.length === 0) {
+      // 没有任何卡片可作锚点，挂起的还原请求作废
+      this.pendingScrollRestore = null;
       const empty = this.listEl.createDiv({ cls: "memoria-empty" });
       // v1.1.19: 在"回顾-每日"模式下给随机 5 条的跳转，避免死页面
       if (this.filter.preset === "on-this-day") {
@@ -2965,6 +3157,21 @@ export class MemoriaView extends ItemView {
         cls: "memoria-empty-sub",
         text: t("empty.defaultSub"),
       });
+      // v2.4.8: 库里有 md、笔记文件夹里却一个都没有 → 基本可以判定是路径设置不对。
+      //   直接把数字摆出来，省得用户（和我）靠猜。
+      if (this.store.getAll().length === 0) {
+        const inFolder = this.store.countFilesInFolder();
+        const inVault = this.app.vault.getMarkdownFiles().length;
+        if (inVault > 0 && inFolder === 0) {
+          empty.createDiv({
+            cls: "memoria-empty-sub memoria-empty-diagnostic",
+            text: t("empty.noFiles", {
+              folder: this.settings.folder,
+              vault: inVault,
+            }),
+          });
+        }
+      }
       return;
     }
 
@@ -2982,9 +3189,9 @@ export class MemoriaView extends ItemView {
         cls: "memoria-day-head memoria-pin-head",
       });
       const pinIcon = pinHead.createSpan({ cls: "memoria-pin-head-icon" });
-      setIcon(pinIcon, "pin");
+      setIconFast(pinIcon, "pin");
       pinHead.createSpan({ text: t("list.pinnedHead", { n: pinnedMemos.length }) });
-      for (const m of pinnedMemos) this.renderMemoCard(pinGroup, m);
+      this.enqueueCards(pinGroup, pinnedMemos);
     }
 
     // 2) 普通笔记按天分组
@@ -3014,7 +3221,7 @@ export class MemoriaView extends ItemView {
       if (date === todayStr) label = `${t("date.today")}  ${wd}`;
       else if (date === yesterdayStr) label = `${t("date.yesterday")}  ${wd}`;
       head.setText(label);
-      for (const m of list) this.renderMemoCard(group, m);
+      this.enqueueCards(group, list);
     }
 
     if (this.pageLimit < memos.length) {
@@ -3083,7 +3290,7 @@ export class MemoriaView extends ItemView {
     for (const [date, list] of groups) {
       // 如果第一个新日期 === 最后一个已渲染 group 的日期 → 合并进去
       if (isFirstGroup && lastGroup && date === lastGroupDate) {
-        for (const m of list) this.renderMemoCard(lastGroup, m);
+        this.enqueueCards(lastGroup, list);
       } else {
         const group = this.listEl.createDiv({ cls: "memoria-day-group" });
         group.dataset.date = date;
@@ -3094,7 +3301,7 @@ export class MemoriaView extends ItemView {
         if (date === todayStr) label = `${t("date.today")}  ${wd}`;
         else if (date === yesterdayStr) label = `${t("date.yesterday")}  ${wd}`;
         head.setText(label);
-        for (const m of list) this.renderMemoCard(group, m);
+        this.enqueueCards(group, list);
       }
       isFirstGroup = false;
     }
@@ -3137,6 +3344,140 @@ export class MemoriaView extends ItemView {
     return `${prefix}${t("list.totalCount", { n })}`;
   }
 
+  /**
+   * v2.4.3（issue #19）：卡片分批绘制。
+   *
+   * 问题：首屏 50 张卡一次画完，每张卡都走 MarkdownRenderer + 事件绑定 + 折叠测量，
+   *   在安卓 WebView（中端机）上是秒级长任务 —— 主线程被占满时既没有交互也画不出首帧。
+   *
+   * 做法：所有卡片进 FIFO 队列，每帧最多占用 CARD_FRAME_BUDGET_MS，
+   *   剩余的下帧继续。DOM 顺序天然正确（卡片是 append 到各自的日期分组容器里，
+   *   分组容器本身仍是同步按序创建），所以不会出现卡片错序或"加载更多"被顶掉的问题。
+   *
+   * 注意：至少保证每帧画 1 张，否则超长单卡会让队列永远推不动。
+   */
+  private static readonly CARD_FRAME_BUDGET_MS = 12;
+  /** v2.4.4: 首屏优先放行的卡片数 —— 一屏能看到的量先同步画完，
+   *  用户的观感是"页面一出现就有内容"，剩下的再按帧补。 */
+  private static readonly CARD_EAGER_COUNT = 6;
+  private cardEagerRemaining = 0;
+
+  private enqueueCards(parent: HTMLElement, memos: Memo[]): void {
+    if (!memos.length) return;
+    if (this.directRenderOnce) {
+      for (const memo of memos) this.drawCard({ parent, memo });
+      return;
+    }
+    for (const memo of memos) this.cardQueue.push({ parent, memo });
+    // 首屏优先：先把一屏的卡片同步画出来，别让用户盯着空白页等
+    while (this.cardEagerRemaining > 0 && this.cardQueue.length) {
+      const task = this.cardQueue.shift();
+      if (!task) break;
+      this.cardEagerRemaining--;
+      this.drawCard(task);
+    }
+    this.flushCardQueue();
+  }
+
+  /** v2.4.5: 单张卡渲染失败不能拖垮整条队列。
+   *  之前 renderMemoCard 抛异常会直接从 rAF 回调里逃出去 —— 剩下的卡片再也不会被调度，
+   *  列表就永久停在"只画了前几张"的状态，而且没有任何提示。 */
+  private drawCard(task: { parent: HTMLElement; memo: Memo }): void {
+    // v2.4.7（2.4.6 回归修复）：这里只能判断"分组容器是否还属于当前列表"，
+    //   绝对不能用 isConnected —— 工作区恢复期间 contentEl 可能还没挂进 document，
+    //   isConnected 为 false，会把首屏所有卡片全部丢掉，表现就是"一条笔记都看不到"。
+    //   Node.contains 比的是树关系，元素没挂到文档上也依然成立。
+    if (this.listEl && !this.listEl.contains(task.parent)) return;
+    try {
+      this.renderMemoCard(task.parent, task.memo);
+    } catch (err) {
+      console.error("[Memoria] Failed to render a memo card:", err);
+      return;
+    }
+    // v2.4.6: 队列是 FIFO，锚点卡画出来时它上方的卡片都已经就位，此时还原滚动才准
+    const pending = this.pendingScrollRestore;
+    if (pending && MemoriaView.memoKey(task.memo) === pending.key) {
+      this.pendingScrollRestore = null;
+      this.restoreScroll(pending);
+    }
+  }
+
+  /** v2.4.6: 卡片的稳定标识。用「日期 + 时间 + 正文前缀」，
+   *  重新解析文件后对象会换新，但同一张卡这三个字段不变。 */
+  private static memoKey(memo: Memo): string {
+    const content = typeof memo.content === "string" ? memo.content : "";
+    return `${memo.date} ${memo.time} ${content.slice(0, 40)}`;
+  }
+
+  /** 记录当前视口顶部那张卡，以及它相对列表顶部的视觉位置 */
+  private captureScrollAnchor(): { key: string; visualTop: number } | null {
+    const list = this.listEl;
+    if (!list || list.scrollTop <= 0) return null;
+    const listTop = list.getBoundingClientRect().top;
+    for (const card of Array.from(
+      list.querySelectorAll<HTMLElement>(".memoria-card")
+    )) {
+      const visualTop = card.getBoundingClientRect().top - listTop;
+      if (visualTop < -1) continue;
+      const key = card.dataset.memoKey;
+      return key ? { key, visualTop } : null;
+    }
+    return null;
+  }
+
+  /** 让锚点卡回到原来的视觉位置 */
+  private restoreScroll(anchor: { key: string; visualTop: number }): void {
+    const list = this.listEl;
+    if (!list) return;
+    const listTop = list.getBoundingClientRect().top;
+    for (const card of Array.from(
+      list.querySelectorAll<HTMLElement>(".memoria-card")
+    )) {
+      if (card.dataset.memoKey !== anchor.key) continue;
+      const contentTop =
+        card.getBoundingClientRect().top - listTop + list.scrollTop;
+      list.scrollTop = Math.max(0, contentTop - anchor.visualTop);
+      return;
+    }
+  }
+
+  private flushCardQueue(): void {
+    if (this.cardFlushHandle !== null || this.disposed) return;
+    const step = () => {
+      this.cardFlushHandle = null;
+      if (this.disposed) {
+        this.cardQueue.length = 0;
+        return;
+      }
+      const deadline = performance.now() + MemoriaView.CARD_FRAME_BUDGET_MS;
+      let drawn = 0;
+      while (this.cardQueue.length) {
+        if (drawn > 0 && performance.now() >= deadline) break;
+        const task = this.cardQueue.shift();
+        // 列表已经重建过时，旧任务指向的容器已脱离文档，drawCard 内部会丢弃
+        if (!task) break;
+        this.drawCard(task);
+        drawn++;
+      }
+      if (this.cardQueue.length) {
+        this.cardFlushHandle = window.requestAnimationFrame(step);
+      } else {
+        // 锚点卡没画出来（被删/被过滤掉），不要再挂到下一次渲染
+        this.pendingScrollRestore = null;
+      }
+    };
+    this.cardFlushHandle = window.requestAnimationFrame(step);
+  }
+
+  private resetCardQueue(): void {
+    this.cardQueue.length = 0;
+    this.cardEagerRemaining = MemoriaView.CARD_EAGER_COUNT;
+    if (this.cardFlushHandle !== null) {
+      window.cancelAnimationFrame(this.cardFlushHandle);
+      this.cardFlushHandle = null;
+    }
+  }
+
   private renderMemoCard(parent: HTMLElement, memo: Memo): void {
     // v2.0.0: 如果开了情感色彩，给卡片加 mood class（卡片左边色条由 CSS 处理）
     let moodCls = "";
@@ -3152,6 +3493,8 @@ export class MemoriaView extends ItemView {
         (this.editingMemo === memo ? " is-editing" : "") +
         moodCls,
     });
+    // v2.4.6: 滚动锚点靠这个 key 找到"同一张卡"（memo 对象在重扫后会重建，不能用引用）
+    card.dataset.memoKey = MemoriaView.memoKey(memo);
     // Desktop drag selects text; double-click still edits. Mobile keeps native selection.
     card.addEventListener("dblclick", (e) => {
       if (Platform.isMobile) return;
@@ -3164,12 +3507,12 @@ export class MemoriaView extends ItemView {
     const timeWrap = head.createDiv({ cls: "memoria-card-time-wrap" });
     if (memo.isPinned) {
       const pinIcon = timeWrap.createSpan({ cls: "memoria-card-pin" });
-      setIcon(pinIcon, "pin");
+      setIconFast(pinIcon, "pin");
       pinIcon.setAttr("aria-label", t("card.pinnedMark"));
     }
     if (memo.isStarred) {
       const starIcon = timeWrap.createSpan({ cls: "memoria-card-star" });
-      setIcon(starIcon, "star");
+      setIconFast(starIcon, "star");
       starIcon.setAttr("aria-label", t("card.starredMark"));
     }
     timeWrap.createSpan({
@@ -3183,7 +3526,7 @@ export class MemoriaView extends ItemView {
       cls: "memoria-icon-btn memoria-card-quote",
       attr: { "aria-label": t("toolbar.quote") },
     });
-    setIcon(quoteBtn, "quote");
+    setIconFast(quoteBtn, "quote");
     quoteBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       this.quoteMemo(memo);
@@ -3193,7 +3536,7 @@ export class MemoriaView extends ItemView {
       cls: "memoria-icon-btn",
       attr: { "aria-label": t("toolbar.more") },
     });
-    setIcon(menuBtn, "more-horizontal");
+    setIconFast(menuBtn, "more-horizontal");
     menuBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       this.showMemoMenu(e, memo);
@@ -3568,7 +3911,7 @@ export class MemoriaView extends ItemView {
           text: t("card.collapseFull"),
         });
         const iconSpan = btn.createSpan({ cls: "memoria-collapse-icon" });
-        setIcon(iconSpan, "chevron-down");
+        setIconFast(iconSpan, "chevron-down");
 
         // v1.3.6 定位策略：
         //   把按钮挂在 card 的**最后一个可见元素**里，作为其最后一个 inline 子元素
@@ -3601,11 +3944,11 @@ export class MemoriaView extends ItemView {
           expanded = !expanded;
           if (expanded) {
             body.removeClass("is-collapsed");
-            setIcon(iconSpan, "chevron-up");
+            setIconFast(iconSpan, "chevron-up");
             label.setText(t("card.collapseFold"));
           } else {
             body.addClass("is-collapsed");
-            setIcon(iconSpan, "chevron-down");
+            setIconFast(iconSpan, "chevron-down");
             label.setText(t("card.collapseFull"));
             card.scrollIntoView({ block: "nearest", behavior: "smooth" });
           }

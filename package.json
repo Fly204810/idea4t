@@ -1,6 +1,6 @@
 {
   "name": "memoria",
-  "version": "2.4.2",
+  "version": "2.4.10",
   "description": "Memoria - Obsidian memos plugin with pure markdown storage",
   "main": "main.js",
   "scripts": {
@@ -8,7 +8,8 @@
     "dev": "node esbuild.config.mjs",
     "build": "node esbuild.config.mjs production",
     "lint": "eslint src",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "dist:css": "node scripts/minify-css.mjs ../dist"
   },
   "keywords": [
     "obsidian",

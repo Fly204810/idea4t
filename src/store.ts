@@ -17,7 +17,23 @@ import { t } from "./i18n";
 export class MemoStore {
   private memos: Memo[] = [];
   private listeners: Array<() => void> = [];
-  private loading = false;
+  /** v2.4.3（issue #19）：并发扫描去重。
+   *  旧实现用 `loading` 布尔量，第二个调用者会**立刻** resolve，
+   *  拿到的是尚未填充的旧数据；视图和插件入口在启动时各调一次 reloadAll 时
+   *  就会出现"视图先画了个空列表，之后再被 emit 补画一次"的双重渲染。
+   *  现在共享同一个 Promise：所有等待者都在真正扫描完成后继续。 */
+  private loadTask: Promise<void> | null = null;
+  /** 是否至少完成过一次完整扫描（视图据此决定"直接画缓存"还是"等扫描"） */
+  private loadedOnce = false;
+  /** v2.4.8: 那次扫描是否发生在"布局已就绪、库索引完整"之后。
+   *  视图为了首屏和页面同时出现，会在工作区恢复期间就发起一次扫描；
+   *  那次结果只能算临时数据，必须由布局就绪后的扫描来盖棺定论。 */
+  private loadedAfterLayout = false;
+  /** 正在进行的扫描期间被写入/删除的文件路径（null = 当前没有扫描在跑） */
+  private touchedDuringScan: Set<string> | null = null;
+  /** v2.4.9: 首屏缓存 —— 把上次会话的解析结果写进 localStorage，
+   *  下次打开时同步读出来直接画，做到"页面和内容同时出现"。 */
+  private cacheTimer: number | null = null;
   /** v1.1.15 初版：每个文件一条 Promise 链（prev.then 套 prev.then...）保证串行。
    *  v1.4.11 改版：改为 running/pending flag，避免长期频繁写入时 Promise 链无限累积
    *    造成内存泄漏 + 每次新 reloadFile 要等前面全部 N 次做完。
@@ -37,6 +53,7 @@ export class MemoStore {
 
   private emit(): void {
     for (const l of this.listeners) l();
+    this.scheduleCacheWrite();
   }
 
   /** v1.4.11: 仅触发监听器重渲染，不改动 memos 数据。
@@ -49,28 +66,173 @@ export class MemoStore {
     return this.memos;
   }
 
+  /** v2.4.9: localStorage 不可用（headless / 隐私模式）时返回 null，调用方直接放弃缓存 */
+  private storage(): Storage | null {
+    try {
+      if (typeof window === "undefined" || !window.localStorage) return null;
+      return window.localStorage;
+    } catch {
+      return null;
+    }
+  }
+
+  private cacheKey(): string {
+    const folder = normalizePath(this.settings.folder);
+    return `memoria.firstPaint.v2:${this.app.vault.getName()}:${folder}`;
+  }
+
+  /**
+   * v2.4.9: 用上次会话的解析结果把首屏撑起来。
+   *
+   * 这是**同步**的（localStorage.getItem + JSON.parse），所以能在 onOpen 里、
+   * Obsidian 第一次绘制之前就把笔记画上去 —— 这是"页面与内容同时出现"唯一可行的做法：
+   * 文件读取是异步的，等它就必然先出现空白页面。
+   *
+   * 注意：这不代表数据已经加载（isLoaded 仍为 false），布局就绪后必定被权威扫描覆盖。
+   */
+  hydrateFromCache(): boolean {
+    const ls = this.storage();
+    if (!ls) return false;
+    try {
+      const raw = ls.getItem(this.cacheKey());
+      if (!raw) return false;
+      const data = JSON.parse(raw) as { v?: unknown; memos?: unknown };
+      if (!data || data.v !== 2 || !Array.isArray(data.memos)) return false;
+      const revived: Memo[] = [];
+      for (const row of data.memos as unknown[]) {
+        if (!Array.isArray(row) || row.length < 6) continue;
+        const [file, date, time, content, r0, r1] = row as [
+          string, string, string, string, number, number,
+        ];
+        if (
+          typeof file !== "string" || typeof date !== "string" ||
+          typeof time !== "string" || typeof content !== "string" ||
+          !Number.isFinite(r0) || !Number.isFinite(r1)
+        ) continue;
+        const datetime = new Date(`${date}T${time}:00`);
+        if (isNaN(datetime.getTime())) continue;
+        revived.push({
+          file, date, time, content,
+          datetime,
+          tags: Array.isArray(row[6]) ? (row[6] as string[]) : [],
+          hasImage: row[7] === true,
+          hasLink: row[8] === true,
+          isPinned: row[9] === true,
+          isStarred: row[10] === true,
+          hasOpenTask: row[11] === true,
+          hasClosedTask: row[12] === true,
+          range: [r0, r1],
+        });
+      }
+      if (!revived.length) return false;
+      this.sortMemos(revived);
+      this.memos = revived;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 变更后防抖写缓存；headless 环境（无 localStorage）直接跳过，不碰定时器 */
+  private scheduleCacheWrite(): void {
+    const ls = this.storage();
+    if (!ls) return;
+    if (this.cacheTimer !== null) window.clearTimeout(this.cacheTimer);
+    this.cacheTimer = window.setTimeout(() => {
+      this.cacheTimer = null;
+      this.writeCache();
+    }, 2000);
+  }
+
+  private writeCache(): void {
+    const ls = this.storage();
+    if (!ls) return;
+    try {
+      const rows = this.memos.map((m) => [
+        m.file, m.date, m.time, m.content,
+        m.range[0], m.range[1],
+        m.tags, m.hasImage, m.hasLink,
+        m.isPinned, m.isStarred, m.hasOpenTask, m.hasClosedTask,
+      ]);
+      const payload = JSON.stringify({ v: 2, memos: rows });
+      // 超过 1MB 就别塞了：localStorage 一般 5MB，塞爆会连累整个 Obsidian
+      if (payload.length > 1_000_000) return;
+      ls.setItem(this.cacheKey(), payload);
+    } catch {
+      /* 配额满 / 被禁用：静默放弃，下次启动走正常扫描 */
+    }
+  }
+
+  /** 是否已完成过至少一次完整扫描（可能是布局就绪前的临时扫描） */
+  get isLoaded(): boolean {
+    return this.loadedOnce;
+  }
+
+  /** v2.4.8: 数据是否可信 —— 必须在布局就绪后扫过一次。
+   *  2.4.5~2.4.7 的 bug：布局就绪前那次扫描如果拿到的文件列表是空的/不全的，
+   *  也把 loadedOnce 置了 true，于是 onLayoutReady 的重扫被跳过，笔记永远读不出来。 */
+  get isStable(): boolean {
+    return this.loadedOnce && this.loadedAfterLayout;
+  }
+
+  /** 当前笔记文件夹里的 md 文件数（给"没找到笔记"的提示用） */
+  countFilesInFolder(): number {
+    return this.collectFiles().length;
+  }
+
   /** 扫描 folder 下的所有 md 文件，重建 memo 列表
    *  v1.4.11: 改为并行读取（之前 for await 串行，5 个年份文件要等 200-400ms）
-   *    并行后大致压到 50-80ms。parseFile 是纯 CPU，不用担心顺序问题。 */
+   *    并行后大致压到 50-80ms。parseFile 是纯 CPU，不用担心顺序问题。
+   *  v2.4.3: 并发调用共享同一次扫描（见 loadTask 注释）。 */
   async reloadAll(): Promise<void> {
-    if (this.loading) return;
-    this.loading = true;
+    if (this.loadTask) return this.loadTask;
+    const task = this.scanAll();
+    this.loadTask = task.finally(() => {
+      this.loadTask = null;
+    });
+    return this.loadTask;
+  }
+
+  private async scanAll(): Promise<void> {
+    // 一次取全量 md，再筛出笔记文件夹内的 —— 避免多调一次 getMarkdownFiles（大库上是 O(n) 遍历）
+    const markdown = this.app.vault.getMarkdownFiles();
+    const files = markdown.filter((f) => this.isInFolder(f));
+    // v2.4.4（issue #19 后续）：扫描期间用户可能已经写入新笔记（首屏在视图层已
+    //   提前可用，输入框一出现就能发送）。旧实现扫描结束时无条件 `memos = result`，
+    //   会把扫描期间写进去的笔记整条覆盖掉 —— 表现为"发了但列表里没有"。
+    //   这里记录被打过的文件路径，收尾时以内存中的最新解析为准。
+    const touched = new Set<string>();
+    this.touchedDuringScan = touched;
+    let parsed: Array<{ path: string; memos: Memo[] }>;
     try {
-      const files = this.collectFiles();
-      const parsed = await Promise.all(
-        files.map(async (f) => {
-          const raw = await this.app.vault.read(f);
-          return parseFile(f.path, raw);
-        })
+      parsed = await Promise.all(
+        files.map(async (f) => ({
+          path: f.path,
+          memos: parseFile(f.path, await this.app.vault.read(f)),
+        }))
       );
-      const result: Memo[] = [];
-      for (const arr of parsed) result.push(...arr);
-      this.sortMemos(result);
-      this.memos = result;
-      this.emit();
     } finally {
-      this.loading = false;
+      this.touchedDuringScan = null;
     }
+    const result: Memo[] = [];
+    for (const entry of parsed) {
+      if (touched.has(entry.path)) continue;
+      result.push(...entry.memos);
+    }
+    if (touched.size) {
+      // 扫描期间被改过的文件：用 reloadFile 已经落库的最新结果补回来
+      for (const memo of this.memos) {
+        if (touched.has(memo.file)) result.push(memo);
+      }
+    }
+    this.sortMemos(result);
+    this.memos = result;
+    // v2.4.8: 扫到 0 个文件、但库里明明有 md —— 说明这次扫描撞上了索引未就绪的窗口，
+    //   不能算"已加载"，留给 onLayoutReady 时的扫描补上。
+    this.loadedOnce = files.length > 0 || markdown.length === 0;
+    this.loadedAfterLayout =
+      this.loadedOnce && this.app.workspace?.layoutReady === true;
+    this.emit();
   }
 
   /** 文件内容变化时重载单个文件
@@ -82,6 +244,7 @@ export class MemoStore {
    *      3. 用户连发多条时尾部 reload 不需要排队等前面所有做完 */
   async reloadFile(file: TFile): Promise<void> {
     if (!this.isInFolder(file)) return;
+    this.touchedDuringScan?.add(file.path);
     const key = file.path;
     const existing = this.reloadLocks.get(key);
     if (existing && existing.running) {
@@ -112,6 +275,7 @@ export class MemoStore {
 
   /** 指定文件从 memo 列表中移除 */
   removeFile(path: string): void {
+    this.touchedDuringScan?.add(path);
     const before = this.memos.length;
     this.memos = this.memos.filter((m) => m.file !== path);
     if (this.memos.length !== before) this.emit();

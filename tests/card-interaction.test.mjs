@@ -19,6 +19,8 @@ function cardFixture(mobile) {
   const memo = {};
   const stop = new Error("The rest of the card rendering is outside this gesture test");
   const card = {
+    // Real cards carry a scroll anchor key; the stub only needs the property to exist.
+    dataset: {},
     addEventListener(name, callback) { listeners.set(name, callback); },
     createDiv() { throw stop; },
   };
