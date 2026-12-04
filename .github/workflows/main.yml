@@ -1,0 +1,55 @@
+name: Build and release
+
+# 触发方式：
+#   1) 网页手动：Actions → "Build and release" → Run workflow
+#   2) 推 tag：git push origin 2.4.10
+#
+# 注意：这个仓库的构建产物在仓库根目录（esbuild 输出 ./main.js），
+# 与 localimg4t（输出到 build/）不同。
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Verify artifacts
+        run: |
+          ls -l main.js manifest.json styles.css
+          test -f main.js
+          test -f manifest.json
+          test -f styles.css
+
+      - name: Read plugin version
+        id: meta
+        run: echo "version=$(jq -r .version manifest.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.version }}
+          name: ${{ steps.meta.outputs.version }}
+          files: |
+            main.js
+            manifest.json
+            styles.css
+          generate_release_notes: true
